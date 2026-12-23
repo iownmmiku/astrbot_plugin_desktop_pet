@@ -135,6 +135,7 @@ class HardeningTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_decay_batches_disk_writes_and_flushes_on_shutdown(self):
         self.plugin.config["enable_state_decay"] = True
+        await self.connect()
         with patch.object(self.plugin, "_save_state", wraps=self.plugin._save_state) as save:
             for _ in range(3):
                 await self.plugin._tick_state(.25)

@@ -24,7 +24,7 @@ Authorization: Bearer your-token
 
 兼容旧端的 `?token=your-token` 查询参数也受支持。桌面端 0.8.1 的网络请求由 Electron 主进程完成，使用请求头携带令牌。不要把令牌写进诊断文本或保存的分享 URL。
 
-普通 HTTP 响应带 `Cache-Control: no-store`。令牌为空时不要求鉴权；远程部署应配置令牌。
+普通 HTTP 响应带 `Cache-Control: no-store`。令牌为空时，只有本机直连不要求鉴权：监听地址对外开放时插件会自动生成令牌，带有 `X-Forwarded-For`、`X-Real-IP` 或 `Forwarded` 请求头的请求返回 `401`。
 
 **浏览器隔离（插件 0.5.2 起）**：服务只供非浏览器客户端（如桌面端主进程）使用，默认不返回 CORS 头。带 `Origin` 请求头的 HTTP 请求与 WebSocket 握手，以及 `Sec-Fetch-Site` 为 `cross-site` / `same-site` 的请求，一律返回 `403 forbidden_origin`，`Origin: null` 永不放行。这可阻止用户浏览的网页在令牌为空时改配置、调用模型或读取聊天。自行开发网页客户端时，在插件配置 `allowed_origins` 中列出其来源；仅对列出的来源响应 `OPTIONS` 预检（`204`，无需令牌）并返回 `Access-Control-Allow-Origin`（该来源）、`Vary: Origin` 及允许的请求头 `Content-Type`、`X-Pet-Token`、`Authorization`。
 
@@ -144,7 +144,7 @@ GET `/api/requests/{request_id}?kind=chat|action` 返回 `status: pending|comple
 | `wake` | 唤醒 | 结束睡眠 | 0 |
 | `poke` | 戳一戳 | 心情 +3 | +2 |
 
-状态会限幅到 0–100。睡觉进入持续状态：`is_sleeping: true`，`sleep_started_at` 为 Unix 秒时间。默认每分钟恢复6点精力，满100时自动醒来；`wake` 可手动唤醒。睡觉和唤醒均为0经验。只计算插件运行时间，不补算关机时长。相同动作默认冷却10秒，重启后剩余冷却仍有效；冷却中返回429 `action_cooldown`，不会重复加状态或经验。
+状态会限幅到 0–100。睡觉进入持续状态：`is_sleeping: true`，`sleep_started_at` 为 Unix 秒时间。默认每分钟恢复6点精力，满100时自动醒来；夜间时段（`night_sleep_hours`）内或没有 WebSocket 客户端连接时继续睡，精力停在100。`wake` 可手动唤醒。睡觉和唤醒均为0经验。只计算插件运行时间，不补算关机时长。相同动作默认冷却10秒，重启后剩余冷却仍有效；冷却中返回429 `action_cooldown`，不会重复加状态或经验。
 
 启用 `llm_action_reply` 时，插件最多等待 `action_llm_timeout_sec` 生成台词。模型忙、超时、异常、人格不可用或返回空文本时，仍使用预置台词完成互动，返回 `200` 和 `fallback: true`。主动关闭模型互动回复时，使用预置台词但 `fallback: false`，因为没有发生生成失败。
 
@@ -342,7 +342,8 @@ POST 是部分字段更新：
 - 人格来源、选定人格、提示词、开场对话、名字或配置的专用模型 ID 改变后，下一次成功聊天建立新的历史。
 - 聊天失败不追加用户孤立消息；状态保存失败时也恢复此次聊天前的历史。
 - 状态和桌面端覆盖配置是磁盘存档；聊天历史、状态修订号、去重缓存、连接列表均不落盘；睡眠状态和动作冷却随养成状态落盘。
-- 状态衰减只在插件服务运行期间计算；停止服务的离线时长不会在下次启动补扣。
+- 状态衰减只在插件服务运行期间计算；停止服务的离线时长不会在下次启动补扣，电脑休眠的时间也不计入。
+- 睡觉或没有 WebSocket 客户端连接时，衰减按 `rest_decay_percent` 放慢，最低降到30，已经更低的数值保持不变。
 
 ## 7. 服务端配置
 
@@ -358,6 +359,8 @@ POST 是部分字段更新：
 | `history_turns` | 6 | 保留的真实聊天轮数 |
 | `action_cooldown_sec` | 10 | 同动作冷却秒数；0关闭时间冷却，仍限制同动作并发 |
 | `sleep_energy_per_min` | 6 | 持续睡眠每分钟恢复精力；范围0.1–60 |
+| `rest_decay_percent` | 20 | 睡觉或没有客户端连接时的衰减速度，正常速度的百分比；范围0–100 |
+| `night_sleep_hours` | 22:00-07:00 | 夜间时段，精力满时不自动醒来；空值关闭 |
 
 ## 8. 旧端兼容说明
 

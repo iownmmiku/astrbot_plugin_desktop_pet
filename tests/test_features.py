@@ -40,6 +40,9 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(awake["state"]["sleep_started_at"])
 
     async def test_sleep_auto_wakes_when_full_and_small_decay_is_not_rounded_away(self):
+        # 白天、桌面端在线时，精力满就醒，状态按正常速度下降。
+        await self.connect()
+        self.plugin.config["night_sleep_hours"] = ""
         self.plugin.state["energy"] = 99
         await self.post("/api/action", {"action": "sleep"})
         await self.plugin._tick_state(.25)

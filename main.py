@@ -5,14 +5,19 @@ import contextlib
 import copy
 import hmac
 import inspect
+import ipaddress
 import json
 import math
 import os
+import re
+import secrets
 import shutil
 import tempfile
 import time
 import uuid
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from aiohttp import WSMsgType, web
 
@@ -40,6 +45,11 @@ DEFAULT_STATE = {"mood": 80, "satiety": 80, "cleanliness": 80, "energy": 80, "ex
 SLEEP_DEFAULTS = {"is_sleeping": False, "sleep_started_at": None}
 STATE_SAVE_INTERVAL_SEC = 60
 DECAY_PER_MIN = {"mood": 0.2, "satiety": 0.5, "cleanliness": 0.2, "energy": 0.3}
+# 睡觉或没有桌面端连接时，数值最多降到这里；已经更低的保持不变。
+REST_DECAY_FLOOR = 30
+DEFAULT_NIGHT_HOURS = "22:00-07:00"
+# 反向代理会带上这些请求头，桌面端直连时没有。
+PROXY_HEADERS = ("X-Forwarded-For", "X-Real-IP", "Forwarded")
 DEFAULT_CONFIG = {
     "pet_name": "桌宠", "persona_source": "custom", "astrbot_persona_id": "",
     "persona": "你是一只住在用户电脑桌面上的可爱桌宠。用简短、活泼、口语化的语气说话，每次回复不超过两句话，可以撒娇、吐槽、卖萌。不要暴露你是 AI 模型。",
@@ -114,6 +124,24 @@ def _number(value, default, low, high):
     return min(high, max(low, value))
 
 
+def _parse_hours(value) -> tuple[int, int] | None:
+    """解析 "22:00-07:00"，返回起止时间在一天中的分钟数；留空或格式不对时返回 None。"""
+    match = re.fullmatch(r"\s*([01]?\d|2[0-3]):([0-5]\d)\s*[-~～–—]\s*([01]?\d|2[0-3]):([0-5]\d)\s*", str(value or "").replace("：", ":"))
+    if not match:
+        return None
+    hour, minute, end_hour, end_minute = map(int, match.groups())
+    return hour * 60 + minute, end_hour * 60 + end_minute
+
+
+def _is_loopback(host: str) -> bool:
+    """只有本机能访问的监听地址；空地址表示监听全部网卡。"""
+    if host.strip().lower() == "localhost":
+        return True
+    with contextlib.suppress(ValueError):
+        return ipaddress.ip_address(host.strip()).is_loopback
+    return False
+
+
 def _validate_config(key: str, value):
     if key in ("enable_chatter", "enable_roam", "llm_action_reply"):
         if type(value) is not bool:
@@ -174,6 +202,7 @@ class DesktopPetPlugin(Star):
         self._state_dirty = False
         self._last_state_save = time.monotonic()
         self._save_failing = False
+        self._local_only = False
         self._load_state()
         self._load_behavior_overrides()
 
@@ -313,15 +342,19 @@ class DesktopPetPlugin(Star):
         self._mark_saved()
         return True
 
+    def _token(self) -> str:
+        return str(self.config.get("auth_token") or "").strip()
+
     def _check_token(self, request: web.Request) -> bool:
-        token = str(self.config.get("auth_token", "") or "")
+        token = self._token()
         if not token:
-            return True
+            # 没有令牌时只接受本机直连；经反向代理转发的请求来自外部。
+            return self._local_only and not any(name in request.headers for name in PROXY_HEADERS)
         offered = [request.headers.get("X-Pet-Token", ""), request.query.get("token", "")]
         auth = request.headers.get("Authorization", "")
         if auth.startswith("Bearer "):
             offered.append(auth[7:])
-        return any(hmac.compare_digest(value.encode(), token.encode()) for value in offered)
+        return any(hmac.compare_digest(value.strip().encode(), token.encode()) for value in offered)
 
     def _allowed_origins(self) -> set[str]:
         value = self.config.get("allowed_origins", [])
@@ -356,7 +389,7 @@ class DesktopPetPlugin(Star):
                 elif self._closing:
                     raise PetError("shutting_down", "桌宠服务正在关闭。", 503)
                 elif not self._check_token(request):
-                    raise PetError("unauthorized", "连接令牌不正确。", 401)
+                    raise PetError("unauthorized", "连接令牌未填写或不正确，可在 AstrBot 的桌宠插件设置中查看。", 401)
                 elif request.method == "POST" and request.body_exists and request.content_type != "application/json":
                     # 强制 JSON 类型，使浏览器跨站请求必须经过预检。
                     raise PetError("unsupported_media_type", "请求的 Content-Type 必须是 application/json。", 415)
@@ -404,6 +437,12 @@ class DesktopPetPlugin(Star):
         port = int(self.config.get("ws_port", 9898))
         if not 0 <= port <= 65535:
             raise ValueError("ws_port 必须在 1–65535 之间（0 仅供测试动态分配端口）")
+        if not _is_loopback(host) and not self._token() and not self._create_token():
+            host = "127.0.0.1"
+        self._local_only = _is_loopback(host)
+        night = self.config.get("night_sleep_hours", DEFAULT_NIGHT_HOURS)
+        if str(night or "").strip() and not _parse_hours(night):
+            logger.warning("[桌宠] night_sleep_hours 格式不对，夜间时段未生效。请写成 22:00-07:00 这样的格式。")
         self._closing = False
         runner = web.AppRunner(self.create_app(), access_log=None, shutdown_timeout=3)
         try:
@@ -414,11 +453,24 @@ class DesktopPetPlugin(Star):
             logger.exception(f"[桌宠] 服务启动失败：{host}:{port}")
             raise
         self._runner = runner
-        if host not in ("localhost", "127.0.0.1", "::1") and not self.config.get("auth_token"):
-            logger.warning("[桌宠] 正在监听非本机地址且未设置 auth_token，请在远程使用前配置令牌。")
         logger.info(f"[桌宠] v{PLUGIN_VERSION} 服务已启动：http://{host}:{port}")
         # 睡眠恢复独立于衰减开关，养成计时始终运行。
         self._decay_task = asyncio.create_task(self._decay_loop(), name="desktop-pet-decay")
+
+    def _create_token(self) -> bool:
+        """对外监听却没有令牌时，生成一个并写入插件配置；写不进去就返回 False。"""
+        previous = self.config.get("auth_token", "")
+        self.config["auth_token"] = secrets.token_urlsafe(24)
+        try:
+            self.config.save_config()
+        except Exception as exc:
+            self.config["auth_token"] = previous
+            logger.error(f"[桌宠] 未设置连接令牌，自动生成后也无法保存（{type(exc).__name__}），本次只监听 127.0.0.1。"
+                         "请在插件设置中填写 auth_token 后重载插件。")
+            return False
+        logger.warning("[桌宠] 监听地址对外开放但没有连接令牌，已自动生成。"
+                       "请在插件设置的“连接令牌”中复制，再填到桌面端的连接设置里。")
+        return True
 
     async def terminate(self):
         self._closing = True
@@ -445,7 +497,8 @@ class DesktopPetPlugin(Star):
         while True:
             await asyncio.sleep(15)
             now = time.monotonic()
-            minutes = (now - previous) / 60
+            # 电脑休眠后醒来，间隔会长达数小时；这段时间不计入。
+            minutes = min((now - previous) / 60, 1)
             previous = now
             try:
                 await self._tick_state(minutes)
@@ -848,12 +901,30 @@ class DesktopPetPlugin(Star):
             return
         yield event.plain_result("🍖 投喂成功！桌宠很开心。")
 
+    def _is_night(self) -> bool:
+        """按 AstrBot 的时区判断是否在夜间时段；取不到时区时用系统时间。"""
+        hours = _parse_hours(self.config.get("night_sleep_hours", DEFAULT_NIGHT_HOURS))
+        if not hours:
+            return False
+        zone = None
+        with contextlib.suppress(Exception):
+            zone = ZoneInfo(self.context.get_config().get("timezone"))
+        now = datetime.fromtimestamp(time.time(), zone)
+        minute, (start, end) = now.hour * 60 + now.minute, hours
+        return start <= minute < end if start <= end else minute >= start or minute < end
+
     async def _tick_state(self, minutes):
-        delta = {key: -value * minutes for key, value in DECAY_PER_MIN.items()} if self.config.get("enable_state_decay", True) else {}
+        sleeping = self.state.get("is_sleeping") is True
+        resting = sleeping or not self._clients
+        delta = {}
+        if self.config.get("enable_state_decay", True):
+            rate = self._limit("rest_decay_percent", 20, 0, 100) / 100 if resting else 1
+            delta = {key: -value * minutes * rate for key, value in DECAY_PER_MIN.items()}
         flags = None
-        if self.state.get("is_sleeping"):
+        if sleeping:
             delta["energy"] = self._limit("sleep_energy_per_min", 6, 0.1, 60) * minutes
-            if self.state["energy"] + delta["energy"] >= 100:
+            # 夜里一直睡到天亮；没有桌面端连接时也不醒，等主人回来。
+            if self.state["energy"] + delta["energy"] >= 100 and self._clients and not self._is_night():
                 flags = {"is_sleeping": False, "sleep_started_at": None}
         if not (delta or flags):
             return
@@ -865,6 +936,8 @@ class DesktopPetPlugin(Star):
         candidate = dict(self.state)
         for key, value in delta.items():
             candidate[key] += value
+            if resting and value < 0:
+                candidate[key] = max(candidate[key], min(self.state[key], REST_DECAY_FLOOR))
         if flags:
             candidate.update(flags)
         candidate = self._normalized_state(candidate)
